@@ -193,8 +193,10 @@ Typical flows (verified 2026-12-22):
 **Samples and data**
 - The 5.8 SHADERBYTECODE `.pak`s label their entries Zlib but store gzip streams; repak leaves
   them compressed. `make_legacyref.sh` decompresses them (43 files). (Open tcl-uepak follow-up.)
-- Earlier runs had two more vanilla sets (`vanilla2`, `vanilla3`; 35 games); they aren't among the
-  project files, so the suites now run on 20 games. Same tests, fewer versions/variants.
+- Earlier runs had two more sets, `vanilla2` and `vanilla3` (35 games then, 20 now). They were most
+  likely older copies (v1/v2) of the vanilla archive: the current v3 set alone covers every engine
+  version 4.27–5.8, encrypted 4.27 and The Isle. No version or container type is missing; the
+  uploads of 2026-12-22 contain no other sample sets (checked).
 - G1R imports packages outside the sample: `$legacy` writes `/Engine/UnknownPackage` placeholders
   there, and the legacy round-trip test skips the import comparison for them.
 - A container the plugin changed has a rebuilt container header chunk; compare its store entries,
