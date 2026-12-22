@@ -1,0 +1,79 @@
+#!/bin/bash
+# Drives Total Commander 11.58 (portable, x64) with the uetoc plugin under Wine 11 on a virtual
+# X display. See ENVIRONMENT.md §5. Every Wine call unsets TMPDIR (Ubuntu's Wine 9 crashes with
+# it; harmless for Wine 11).
+#
+#   t x                 start Xvfb :99 (1600x1000) + openbox, if not running
+#   t init              new Wine prefix, unpack TC, write wincmd.ini, copy the game sample
+#   t install           copy the freshly built plugin DLL (+ uetoc.ini on first install, deps\)
+#   t start | t stop    start TC (answers the trial screen, maximises) / kill TC and wineserver
+#   t k TOKENS...       keys via wkeys (down, enter, f5, alt+f5, ctrl+pgdn, text:abc, wait:500)
+#   t dump              windows and their controls (dialog texts, checkbox states)
+#   t paths             TC's panel paths
+#   t cd PATH           type `cd PATH` into TC's command line of the active panel
+#   t click X Y         mouse click (xdotool clicks are reliable; xdotool keys are not)
+#   t shot NAME         screenshot to $SHOTS/NAME.png
+#   t log [N]           last N lines of the plugin log
+#   t restore           put the game sample's containers back (after packing tests)
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+: "${WINEPREFIX:=/home/claude/wp}"
+: "${DISPLAY_NO:=99}"
+: "${SHOTS:=/home/claude/scratch}"
+: "${TESTDATA:=/home/claude/testdata}"
+: "${OODLE_DIR:=/home/claude/deps}"
+: "${TC_ARCHIVE:=/home/claude/archives/tcmd115801x64_portable.7z}"
+export WINEPREFIX DISPLAY=":$DISPLAY_NO" WINEDEBUG=-all PATH="/opt/wine-stable/bin:$PATH"
+C=$WINEPREFIX/drive_c
+TC=$C/tc/portable
+PLUG=$TC/plugins/wcx/uetoc
+GAME_SRC=$TESTDATA/c58/vanilla_ue_compressed/unencrypted/packed_as_versioned/5.8/zlib
+GAME=$C/game/Moadra/Content/Paks
+WKEYS=$C/tc/wkeys.exe
+w() { env -u TMPDIR wine "$@"; }
+mkdir -p "$SHOTS"
+
+case "${1:-}" in
+  x)
+    pgrep -x Xvfb >/dev/null || { Xvfb ":$DISPLAY_NO" -screen 0 1600x1000x24 >/dev/null 2>&1 & sleep 2; }
+    pgrep -x openbox >/dev/null || { openbox >/dev/null 2>&1 & sleep 1; }
+    echo "X :$DISPLAY_NO ready" ;;
+  init)
+    "$0" x
+    # no Mono/Gecko: their installer dialog would block wineboot; TC needs neither
+    rm -rf "$WINEPREFIX"; env -u TMPDIR WINEDLLOVERRIDES="mscoree,mshtml=" timeout 300 wineboot -i >/dev/null 2>&1; env -u TMPDIR timeout 120 wineserver -w
+    mkdir -p "$C/tc" "$GAME" "$C/src" "$C/out"
+    7z x -y -bd -o"$C/tc" "$TC_ARCHIVE" >/dev/null
+    cp "$HERE/wincmd.ini" "$C/tc/wincmd.ini"; : > "$C/tc/wcx_ftp.ini"
+    cp "$HERE/wkeys/target/x86_64-pc-windows-gnu/release/wkeys.exe" "$WKEYS"
+    cp "$GAME_SRC"/* "$GAME/"
+    "$0" install
+    echo "prefix ready: $WINEPREFIX" ;;
+  install)
+    mkdir -p "$PLUG/deps"
+    cp "$REPO/target/x86_64-pc-windows-gnu/release/uetoc.dll" "$PLUG/uetoc.wcx64"
+    [ -f "$PLUG/uetoc.ini" ] || sed 's/^DebugLog=0/DebugLog=1/' "$REPO/uetoc.ini" > "$PLUG/uetoc.ini"
+    cp "$OODLE_DIR"/oo2core_*_win64.dll "$PLUG/deps/" 2>/dev/null
+    echo "installed $(stat -c%s "$PLUG/uetoc.wcx64") bytes" ;;
+  start)
+    "$0" x
+    ( cd "$TC" && nohup env -u TMPDIR wine TOTALCMD64.EXE '/i=C:\tc\wincmd.ini' '/f=C:\tc\wcx_ftp.ini' >/tmp/tc.log 2>&1 & )
+    for i in $(seq 30); do sleep 1; n=$(w "$WKEYS" dump 2>/dev/null | grep -A40 '"Total Commander"$' | grep -oE 'id=[0-9]+ "[123]"$' | head -1 | grep -oE '[123]"$' | tr -d '"'); [ -n "$n" ] && break; done
+    echo "trial screen button: ${n:-not found}"
+    [ -n "${n:-}" ] && w "$WKEYS" focus:"Total Commander" "$n" >/dev/null 2>&1
+    sleep 2
+    win=$(xdotool search --name "Total Commander \(x64\)" 2>/dev/null | head -1)
+    [ -n "$win" ] && xdotool windowmove "$win" 0 0 windowsize "$win" 1600 1000
+    echo "TC window: ${win:-none}" ;;
+  stop) pkill -f TOTALCMD64 2>/dev/null; env -u TMPDIR wineserver -k 2>/dev/null; echo stopped ;;
+  k) shift; w "$WKEYS" "$@" 2>&1 | grep -v '^$' ;;
+  dump) w "$WKEYS" dump 2>&1 | grep -v '^$' ;;
+  paths) w "$WKEYS" tcpaths 2>&1 | grep -v '^$' ;;
+  cd) shift; w "$WKEYS" focus:"Total Commander (x64)" text:"cd $*" enter >/dev/null 2>&1; sleep 1 ;;
+  click) xdotool mousemove "$2" "$3" click 1 ;;
+  shot) import -window root "$SHOTS/$2.png" && echo "$SHOTS/$2.png" ;;
+  log) tail -n "${2:-30}" "$PLUG/uetoc.log" | cut -c1-220 ;;
+  restore) cp "$GAME_SRC"/* "$GAME/"; rm -f "$GAME"/zzz_* "$GAME"/SML_P.*; echo restored ;;
+  *) sed -n 2,22p "$0" ;;
+esac

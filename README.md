@@ -83,3 +83,5 @@ IOSTORE_SAMPLES=/path/to/samples IOSTORE_OODLE=/path/to/oodle-lib-folder cargo t
 `tools/fetch_isle_server.sh` (default, ~1 GB) and `tools/fetch_ark_server.sh` (chunks > 2 GB),
 both anonymous Steam downloads through DepotDownloader. `tools/ucas_trim.py` makes small
 upload copies of big containers.
+
+Development and test setup (build, samples, Total Commander under Wine 11): [ENVIRONMENT.md](ENVIRONMENT.md).
