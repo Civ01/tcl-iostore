@@ -81,7 +81,7 @@ IOSTORE_SAMPLES=/home/claude/samples IOSTORE_OODLE=/home/claude/deps \
 IOSTORE_LEGACY_REF=/home/claude/legacyref cargo test --release
 git checkout -q Cargo.lock; rm -rf /tmp/uetoc-pack-tests /tmp/uetoc-test-*
 ```
-- 52 tests, ~10 s. Without the variables the sample tests skip (that's what CI runs).
+- 55 tests, ~15 s. Without the variables the sample tests skip (that's what CI runs).
 - `IOSTORE_SAMPLES`: a folder of sample sets; every `global.utoc` below it is a game (20 now).
   The SHADERBYTECODE set is **not** linked in: shader-only sets break the read tests. Folder names
   must keep their version tags (`ue5.6`, `5.8`, `g1r`, `ue50` …): the legacy round trip derives the
@@ -144,7 +144,7 @@ Typical flows (verified 2026-12-22):
 
 ## 6. Smoke test after a rebuild (what was run on 2026-12-22)
 
-1. `cargo test --release` with the three variables → `52 passed` (legacy reference: 29 identical).
+1. `cargo test --release` with the three variables → `55 passed` (legacy reference: 29 identical).
 2. `cargo build --release --target x86_64-pc-windows-gnu` → `uetoc.dll` 2,400,256 bytes.
 3. `t init; t start` → trial screen answered, TC maximised, panel paths as above.
 4. Open `pakchunk11-Windows.ucas` → `$chunks`, `$legacy`, `Moadra`; log: TOC v8, 55 items (49 files).

@@ -20,6 +20,7 @@ pub mod legacy;
 pub mod log;
 pub mod pack;
 pub mod pack_settings;
+pub mod ue4_bundles;
 pub mod validate;
 pub mod source_stream;
 pub mod add;

@@ -39,6 +39,11 @@ pub enum Issue {
     ExportsRemoved { names: Vec<String> },
     /// Public exports whose class changed.
     ClassChanged { names: Vec<String> },
+    /// UE 4.27: exports finished in a later bundle than the game's packages wait for, or fewer
+    /// bundles than they count on (SPEC §8.10).
+    BundlesChanged { late: Vec<String>, fewer: bool },
+    /// UE 4.27: packages that would wait for each other forever.
+    LoadCircle { packages: Vec<String> },
 }
 
 impl Issue {
@@ -48,7 +53,7 @@ impl Issue {
 
     /// Whether other game packages that import this one can break (exports gone or retyped).
     pub fn affects_importers(&self) -> bool {
-        matches!(self, Issue::ExportsRemoved { .. } | Issue::ClassChanged { .. })
+        matches!(self, Issue::ExportsRemoved { .. } | Issue::ClassChanged { .. } | Issue::BundlesChanged { .. })
     }
 
     pub fn describe(&self) -> String {
@@ -78,9 +83,25 @@ impl Issue {
             Issue::ImportsOutOfRange { needed, available } => format!("uses {needed} imported packages, the game's entry lists {available}"),
             Issue::ExportCountChanged { old, new } => format!("{new} exports, the game's entry says {old}"),
             Issue::ExportsRemoved { names } => format!("public exports removed: {}", few(names)),
+            Issue::BundlesChanged { late, fewer } => {
+                let mut parts = Vec::new();
+                if !late.is_empty() {
+                    parts.push(format!("loads later than other packages expect: {}", few(late)));
+                }
+                if *fewer {
+                    parts.push("fewer export bundles than other packages refer to".into());
+                }
+                parts.join("; ")
+            }
+            Issue::LoadCircle { packages } => circle_text(packages),
             Issue::ClassChanged { names } => format!("class changed: {}", few(names)),
         }
     }
+}
+
+pub fn circle_text(packages: &[String]) -> String {
+    let more = if packages.len() > 6 { format!(" … (+{})", packages.len() - 6) } else { String::new() };
+    format!("the game may never finish loading: these packages wait for each other: {}{more}", packages.iter().take(6).cloned().collect::<Vec<_>>().join(", "))
 }
 
 /// Result for one package.

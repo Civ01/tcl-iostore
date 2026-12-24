@@ -5,18 +5,16 @@
 //! copy is planned as raw Zen files, with the converted store entry attached to the input.
 
 use crate::pack::{Game, Input, PackError};
-use iostore::{ChunkId, ChunkKind, TocVersion};
+use iostore::TocVersion;
 use retoc::container_header::{EIoContainerHeaderVersion, StoreEntry};
 use retoc::legacy_asset::{FLegacyPackageFileSummary, FSerializedAssetBundle};
-use retoc::zen::FZenPackageHeader;
-use retoc::zen_asset_conversion::{build_zen_asset, ConvertedZenAssetBundle, LegacyExportBundles};
+use retoc::zen_asset_conversion::{build_zen_asset_planned, load_graph_ue4, ConvertedZenAssetBundle};
 use crate::dlog;
 use retoc::zen::FPackageFileVersion;
-use retoc::{EIoStoreTocVersion, FPackageId, UEPathBuf};
+use retoc::{EIoStoreTocVersion, UEPathBuf};
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
 
 /// What a converted input carries into planning.
 #[derive(Debug, Clone)]
@@ -25,6 +23,8 @@ pub struct Converted {
     pub entry: StoreEntry,
     /// The legacy `.uasset`/`.umap` it came from.
     pub legacy: PathBuf,
+    /// UE 4.27: packages that would wait for each other forever, this one among them (SPEC §8.10).
+    pub circle: Vec<String>,
 }
 
 /// Temporary folder of the converted packages, removed when dropped.
@@ -110,14 +110,14 @@ pub fn prepare(inputs: Vec<Input>, game: &Game, toc: TocVersion, header: Option<
     let (Some(toc_enum), Some(hv)) = (toc_enum, header) else {
         return Err(PackError::User(format!("Nothing was packed. Legacy packages can't be converted for this game: its TOC version ({}) or container-header version isn't known.", toc.0)));
     };
-    let needs_fixup = hv <= EIoContainerHeaderVersion::Initial;
+    let numbered = crate::ue4_bundles::numbered(hv);
     let log = retoc::logging::Log::no_log();
     let temp = TempDir(std::env::temp_dir().join(format!("uetoc-pack-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))));
     std::fs::create_dir_all(&temp.0)?;
     let mut drop_src: Vec<PathBuf> = Vec::new();
     let mut failed: Vec<usize> = Vec::new();
     let mut extra: Vec<Input> = Vec::new();
-    let mut out: Vec<(usize, ConvertedZenAssetBundle)> = Vec::new();
+    let mut ready: Vec<Pending> = Vec::new();
     for &i in &legacy {
         let input = &inputs[i];
         let shown = input.archive_path.clone();
@@ -146,72 +146,78 @@ pub fn prepare(inputs: Vec<Input>, game: &Game, toc: TocVersion, header: Option<
             memory_mapped_bulk_data_buffer: read_bulk("m.ubulk"),
         };
         let path = UEPathBuf::from(full_of(&shown));
+        ready.push(Pending { index: i, shown, path, fallback, bundle, uexp });
+    }
+    // UE 4.27: all packages are arranged together, to fit the game's (SPEC §8.10)
+    let mut planned: HashMap<usize, crate::ue4_bundles::Planned> = HashMap::new();
+    if numbered {
+        let mut graphs = Vec::new();
+        let mut kept: Vec<Pending> = Vec::new();
+        for p in ready {
+            match caught(|| load_graph_ue4(&p.bundle, &p.path, p.fallback, hv, &log)) {
+                Ok(g) => {
+                    graphs.push(g);
+                    kept.push(p);
+                }
+                Err(e) => {
+                    refused.push((p.shown, e));
+                    failed.push(p.index);
+                    drop_src.push(p.uexp);
+                }
+            }
+        }
+        ready = kept;
+        let names: Vec<String> = ready.iter().map(|p| p.shown.clone()).collect();
+        let mut ue4 = crate::ue4_bundles::Ue4Game::new(game, toc, toc_enum, hv);
+        let plans = crate::ue4_bundles::plan(&graphs, &names, &mut ue4).map_err(|e| PackError::User(format!("Nothing was packed. The legacy packages can't be arranged for this game: {e}")))?;
+        planned = ready.iter().map(|p| p.index).zip(plans).collect();
+    }
+    let mut out: Vec<(usize, ConvertedZenAssetBundle, Vec<String>)> = Vec::new();
+    for p in ready {
+        let Pending { index: i, shown, path, fallback, bundle, uexp } = p;
         let started = std::time::Instant::now();
-        let converted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_zen_asset(bundle, &HashMap::new(), &path, fallback, hv, needs_fixup, None, None, &log)));
-        match converted {
-            Ok(Ok(c)) => {
+        let (plan, circle) = match planned.remove(&i) {
+            Some(x) => {
+                for u in &x.unresolved {
+                    dlog!("  legacy {shown}: waits for all of {u} (neither in the game nor in this copy)");
+                }
+                (Some(x.plan), x.circle)
+            }
+            None => (None, Vec::new()),
+        };
+        match caught(|| build_zen_asset_planned(bundle, &HashMap::new(), &path, fallback, hv, false, None, None, plan, &log)) {
+            Ok(c) => {
                 dlog!("  legacy {shown}: converted in {} ms ({} bytes, {} imports)", started.elapsed().as_millis(), c.package_data().len(), c.store_entry().imported_packages.len());
-                drop_src.push(uexp.clone());
+                drop_src.push(uexp);
                 // bulk files beside it that the copy doesn't name
                 for ext in BULK_EXTS {
-                    let p = bulk_path(&input.src, ext);
+                    let p = bulk_path(&inputs[i].src, ext);
                     if p.is_file() && !inputs.iter().any(|x| crate::pack::same_path(&x.src, &p)) {
                         let len = std::fs::metadata(&p)?.len();
                         extra.push(Input { src: p, archive_path: format!("{}.{ext}", stem(&shown)), len, converted: None });
                     }
                 }
-                out.push((i, c));
+                out.push((i, c, circle));
             }
-            Ok(Err(e)) => {
-                refused.push((shown, format!("conversion failed: {e:#}")));
+            Err(e) => {
+                refused.push((shown, e));
                 failed.push(i);
                 drop_src.push(uexp);
-            }
-            Err(_) => {
-                refused.push((shown, "conversion failed (unexpected data)".into()));
-                failed.push(i);
-                drop_src.push(uexp);
-            }
-        }
-    }
-    // UE 4.27: arcs to the other packages' export bundles (converted together, else the game's)
-    if needs_fixup {
-        let lookup: HashMap<FPackageId, Arc<RwLock<ConvertedZenAssetBundle>>> = HashMap::new();
-        let mut cache: HashMap<FPackageId, Option<LegacyExportBundles>> = HashMap::new();
-        let mut headers = crate::pack::HeaderCache::default();
-        // packages of this copy: their export bundles come from their own (new) headers
-        for (_, c) in &out {
-            if let Ok(h) = FZenPackageHeader::deserialize(&mut Cursor::new(c.package_data().to_vec()), Some(c.store_entry().clone()), toc_enum, hv, None) {
-                cache.insert(c.package_id, Some(LegacyExportBundles::from_header(&h)));
-            }
-        }
-        let imported: Vec<FPackageId> = out.iter().flat_map(|(_, c)| c.store_entry().imported_packages.clone()).collect();
-        for pkg in imported {
-            if !cache.contains_key(&pkg) {
-                let v = game_export_bundles(game, toc, toc_enum, hv, pkg, &mut headers);
-                cache.insert(pkg, v);
-            }
-        }
-        for (i, c) in out.iter_mut() {
-            let resolve = |pkg: FPackageId, index, command, name: Option<&str>| -> Option<i32> { cache.get(&pkg)?.as_ref()?.resolve(index, command, name) };
-            let unresolved = c.fixup_legacy_external_arcs_with(&lookup, &resolve, &log).map_err(|e| PackError::User(format!("{}: {e:#}", inputs[*i].archive_path)))?;
-            for u in unresolved {
-                dlog!("  legacy {}: arc to {u} not resolved (package neither in the game nor in this copy)", inputs[*i].archive_path);
             }
         }
     }
     let mut result: Vec<Input> = Vec::new();
     let converted = out.len();
-    let mut by_index: HashMap<usize, ConvertedZenAssetBundle> = out.into_iter().collect();
+    let mut by_index: HashMap<usize, (ConvertedZenAssetBundle, Vec<String>)> = out.into_iter().map(|(i, c, x)| (i, (c, x))).collect();
     for (i, input) in inputs.into_iter().enumerate() {
         if failed.contains(&i) || drop_src.iter().any(|d| crate::pack::same_path(d, &input.src)) {
             continue;
         }
         match by_index.remove(&i) {
-            Some(c) => {
+            Some((c, circle)) => {
                 let file = temp.0.join(format!("{i}.{}", lower_ext(&input.archive_path)));
                 std::fs::write(&file, c.package_data())?;
-                result.push(Input { src: file, archive_path: input.archive_path, len: c.package_data().len() as u64, converted: Some(Converted { entry: c.store_entry().clone(), legacy: input.src }) });
+                result.push(Input { src: file, archive_path: input.archive_path, len: c.package_data().len() as u64, converted: Some(Converted { entry: c.store_entry().clone(), legacy: input.src, circle }) });
             }
             None => result.push(input),
         }
@@ -225,14 +231,24 @@ fn bulk_path(asset: &Path, ext: &str) -> PathBuf {
     PathBuf::from(format!("{s}.{ext}"))
 }
 
-/// Export bundles of a package the game already has (UE 4.27 arc resolution).
-fn game_export_bundles(game: &Game, toc: TocVersion, toc_enum: EIoStoreTocVersion, hv: EIoContainerHeaderVersion, pkg: FPackageId, headers: &mut crate::pack::HeaderCache) -> Option<LegacyExportBundles> {
-    let chunk = ChunkId::create(pkg.0, 0, ChunkKind::ExportBundleData, toc)?;
-    let f = game.by_id.get(&chunk)?.first()?.clone();
-    let entry = headers.get(&f.utoc).ok().flatten().and_then(|h| h.get_store_entry(pkg));
-    let data = crate::pack::open_quiet(&f.utoc).ok()?.read_chunk(f.index).ok()?;
-    let h = FZenPackageHeader::deserialize(&mut Cursor::new(data), entry, toc_enum, hv, None).ok()?;
-    Some(LegacyExportBundles::from_header(&h))
+/// A legacy package read from disk, ready to convert.
+struct Pending {
+    /// Index into the inputs.
+    index: usize,
+    shown: String,
+    path: UEPathBuf,
+    fallback: Option<FPackageFileVersion>,
+    bundle: FSerializedAssetBundle,
+    uexp: PathBuf,
+}
+
+/// Runs a conversion step; retoc panics on some malformed input, so that is caught too.
+fn caught<T>(f: impl FnOnce() -> anyhow::Result<T>) -> Result<T, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(format!("conversion failed: {e:#}")),
+        Err(_) => Err("conversion failed (unexpected data)".into()),
+    }
 }
 
 /// The store entry for a converted package that replaces (or is copied over) a game package:

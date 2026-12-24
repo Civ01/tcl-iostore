@@ -24,6 +24,7 @@ superseded plans were removed (see git history before v4). Decisions are the use
 | N1b | New files: packages (5.3+) and their bulk files, `ValidateOnAdd`, mount-point question (§8.4, §8.6) | done 2026-11-20 |
 | — | New-container mount-point dialog, paths that follow the mount point (§8.3) | done 2026-11-23 |
 | N2 | Packing legacy cooked files (`.uasset`+`.uexp`), converted to Zen; all versions 4.27–5.8 (§8.9) | done 2026-11-24 |
+| — | UE 4.27: converted packages keep the export bundles the game waits for (§8.10) | done 2026-12-25 |
 
 Remaining work: §15.
 
@@ -326,6 +327,7 @@ loading without any error at pack time (§1):
 | import map points past the entry's list | 5.0–5.2 | no |
 | export count vs the entry; doesn't parse with the entry | ≤ 5.2 | no |
 | public exports removed or class changed, with the game packages importing it | all (4.27: path hashes) | no |
+| exports finished in a later export bundle than game packages wait for, or fewer bundles; packages that would wait for each other forever (§8.10) | 4.27 | no |
 
 4.27 import maps hold path hashes, so added imports can't be detected. Shader maps and bulk data
 aren't checked. Warn = Yes/No list (`[fixable]` marks); Fix = correct, pack, then a report
@@ -377,16 +379,49 @@ like raw Zen files. Mixed raw + legacy copies work.
   shader-map hashes (shader libraries aren't converted, N2b). `ValidateOnReplace` checks the
   converted package against the converted entry, so only the name, removed public exports and
   changed classes can come up; `ValidateOnAdd` as for raw packages.
-- **UE 4.27:** Zen packages carry arcs to the export bundles of the packages they import. They are
-  resolved against the packages converted in the same copy, else against the game's own Zen
-  packages (`LegacyExportBundles`: every export keyed by the hash of its path, so subobjects such
-  as widget trees resolve too; single-bundle packages trivially). Arcs to packages neither has
-  are written as "last bundle" and logged. On the 4.27 sample, arcs equal the game's for 25 of 28
-  packages; the 3 others come from the `$legacy` round trip used to make the input.
+- **UE 4.27:** the packages of a copy are arranged together to fit the game's (§8.10).
 - Converted packages go to a temporary folder (`%TEMP%\uetoc-pack-*`), removed afterwards.
 - Tests: `legacy_input_matches_the_engine_cook` (engine reference), `legacy_round_trip_replaces_and_adds`
   (35 sample games, 4.27–5.8: a package's `$legacy` files replace it with ValidateOnReplace=Error,
   are added back after deleting it — pre-5.3 included —, imports equal; `.uasset` alone refused).
+
+### 8.10 UE 4.27 export bundles
+A 4.27 package waits for *numbered* export bundles of the packages it imports
+(`SetupSerializedArcs`: "bundle 1 of X"), and the cooker cuts bundles wherever its one load order
+over all packages switches package (`ComputeLoadOrder`, `BuildBundles`). So a converted package
+can't be laid out alone: with bundles of its own, the game's packages that import it stop waiting
+too early and can fail with "Could not find class/outer/template object". Until 2026-12-25 to-zen's
+one-bundle-per-public-export layout did that (sample: 46 of 47 waits). **Containers with legacy
+4.27 packages packed before then have to be packed again.** UE 5.0+ isn't affected: the loader looks
+the bundle of an import up in the imported package (`ExportToBundleMappings`).
+
+`retoc::ue4_load_order::solve` orders all converted packages of a copy at once (`ue4_bundles.rs`
+collects the game's side):
+- **Package the game has** (replace, or override from another container): bundle `i` finishes
+  everything the game's bundle `i` did, in the game's order. New exports that something in those
+  bundles needs come just before it, the others in a bundle behind them. Exports that are gone leave
+  their bundle in place, even empty, so the numbers stay.
+- **Several versions in the game** (patch, other mod) with different bundles: every bundle number
+  that some package really waits for is honoured for every version.
+- **New packages:** the cooker's rule, a new bundle where the common order switches package.
+- **Arcs:** bundle numbers of the packages converted along, else of the game's version that loads
+  last (`_P` rules); packages found nowhere: -1, "the last bundle", as the cooker writes for
+  packages outside the cook. Written sorted and without duplicates, as the cooker does.
+- **Circles:** game packages that both import converted ones and are imported by them (directly or
+  not) take part with their bundles fixed. If the packages would wait for each other,
+  `ValidateOnReplace` / `ValidateOnAdd` report it with their names.
+- **Raw Zen files** aren't changed, only checked (§8.5).
+
+Limits: a mod's reference to a package the user doesn't have (DLC) can't be checked for circles;
+a reported circle is one in the layout found, which for heavily edited packages may not be the only
+possible one. Waits on localized variants (`L10N`) of an imported package aren't written.
+
+Tests: `random_mods_load_in_random_games` (fork: 3,889 random games cooked by the cooker's rule and
+modded, against a model of the loader), `ue4_packages_keep_the_bundles_the_game_waits_for` (4.27
+sample: every package alone, in groups, all together, in place and in a new `_P` container; no wait
+ends early, bundles equal the game's; packed alone 18 of 28 are byte-identical, the rest differ
+through the `$legacy` round trip that made the input), `ue4_raw_file_with_moved_bundles_is_reported`.
+Not yet loaded in a real game.
 
 ## 9. Source stream (N7)
 On extraction an NTFS stream `<file>:uetoc.source` (format `uetoc-source 1`: legacy flag,
@@ -449,7 +484,7 @@ returns `E_EABORTED`, so TC adds "User abort!" after the plugin's message (as ue
 ---
 
 ## 14. Testing
-`cargo test --release`, 52 tests. Samples in `IOSTORE_SAMPLES` (a folder of sample sets; sets that
+`cargo test --release`, 55 tests. Samples in `IOSTORE_SAMPLES` (a folder of sample sets; sets that
 are shader-only break the read tests), Oodle library folder in `IOSTORE_OODLE`, keys from `key.txt`
 next to a container. Without samples the sample tests skip (CI). Windows CI checks real NTFS
 streams.
@@ -510,6 +545,7 @@ SHADERBYTECODE sample (`.pak` libraries vs IoStore chunks of the same cook).
   as Zlib (repak left them compressed).
 - tcl-uepak follow-up from N2: repak leaves the 5.8 sample's gzip-in-"Zlib" entries compressed
   (43 files).
+- UE 4.27 in a real game: load a container packed from legacy files (§8.10).
 - Real Windows checks: dialog layout and fonts, install from the CI package and the `.utoc`
   association (pluginst.inf names only `.ucas`), `dir /r` on a dragged-out package (§9).
 - Block signature rule (The Isle `Signed`); on-demand containers if a sample turns up.

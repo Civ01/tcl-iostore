@@ -1052,3 +1052,186 @@ fn legacy_round_trip_replaces_and_adds() {
     }
     eprintln!("legacy round trip: {tested} games");
 }
+
+// ---------------------------------------------------------------------------
+// UE 4.27 export bundles (SPEC §8.10)
+
+type Ue4Step = (String, bool);
+/// Every package of a 4.27 game: its bundles (steps by export path) and arcs (own bundle, package, its bundle or -1).
+struct Ue4View(std::collections::BTreeMap<u64, (Vec<Vec<Ue4Step>>, Vec<(usize, u64, i32)>, Vec<u8>)>);
+
+impl Ue4View {
+    /// `later` containers win over `utocs` before them.
+    fn read(utocs: &[PathBuf]) -> Ue4View {
+        let mut out = std::collections::BTreeMap::new();
+        for t in utocs {
+            let s = snapshot(t);
+            for (id, data) in s.chunks.iter().filter(|(id, _)| iostore::ChunkId(**id).kind(s.version) == ChunkKind::ExportBundleData) {
+                let entry = entry_of(&s, *id).unwrap();
+                let h = retoc::zen::FZenPackageHeader::deserialize(&mut std::io::Cursor::new(data), Some(entry), retoc::EIoStoreTocVersion::PartitionSize, retoc::container_header::EIoContainerHeaderVersion::Initial, None).unwrap();
+                let path = |mut i: usize| {
+                    let mut p = String::new();
+                    loop {
+                        let e = &h.export_map[i];
+                        p = format!("{}/{p}", h.name_map.get(e.object_name));
+                        match e.outer_index.export() {
+                            Some(o) => i = o as usize,
+                            None => return p,
+                        }
+                    }
+                };
+                let bundles = h.export_bundle_headers.iter().map(|b| h.export_bundle_entries[b.first_entry_index as usize..][..b.entry_count as usize].iter().map(|e| (path(e.local_export_index as usize), e.command_type == retoc::zen::EExportCommandType::Serialize)).collect()).collect();
+                let arcs = h.external_package_dependencies.iter().flat_map(|d| d.legacy_dependency_arcs.iter().map(|a| (a.to_export_bundle_index as usize, d.from_package_id.0, a.from_export_bundle_index))).collect();
+                out.insert(iostore::ChunkId(*id).id64(), (bundles, arcs, data.clone()));
+            }
+        }
+        Ue4View(out)
+    }
+    fn bundle(&self, package: u64, bundle: i32) -> usize {
+        usize::try_from(bundle).unwrap_or(self.0[&package].0.len() - 1)
+    }
+    /// Everything loads: no package waits for a bundle that doesn't exist or for itself.
+    fn loads(&self) -> bool {
+        let mut done: std::collections::HashSet<(u64, usize)> = Default::default();
+        let total: usize = self.0.values().map(|p| p.0.len()).sum();
+        loop {
+            let before = done.len();
+            for (id, (bundles, arcs, _)) in &self.0 {
+                for b in 0..bundles.len() {
+                    let ready = (b == 0 || done.contains(&(*id, b - 1))) && arcs.iter().filter(|a| a.0 == b && self.0.contains_key(&a.1)).all(|a| done.contains(&(a.1, self.bundle(a.1, a.2))));
+                    if ready {
+                        done.insert((*id, b));
+                    }
+                }
+            }
+            if done.len() == total {
+                return true;
+            }
+            if done.len() == before {
+                return false;
+            }
+        }
+    }
+    /// The game's arcs into packages that differ now: (all, released too early).
+    fn early(&self, now: &Ue4View) -> (usize, usize) {
+        let (mut all, mut early) = (0, 0);
+        for (id, (_, arcs, _)) in self.0.iter().filter(|(id, p)| now.0[*id].1 == p.1) {
+            for (_, from, bundle) in arcs.iter().filter(|a| self.0.contains_key(&a.1)) {
+                let _ = id;
+                all += 1;
+                let last = now.bundle(*from, *bundle);
+                let finished: std::collections::HashSet<&Ue4Step> = now.0[from].0.iter().take(last + 1).flatten().collect();
+                if last >= now.0[from].0.len() || self.0[from].0[..=self.bundle(*from, *bundle)].iter().flatten().any(|s| !finished.contains(s)) {
+                    early += 1;
+                }
+            }
+        }
+        (all, early)
+    }
+}
+
+/// UE 4.27 games: every package packed back from its `$legacy` files, alone, in groups and all
+/// together, in place and into a new `_P` container: the game's other packages still find what they
+/// wait for in the bundle they name, and nothing waits forever.
+#[test]
+fn ue4_packages_keep_the_bundles_the_game_waits_for() {
+    let _l = lock();
+    let mut tested = 0;
+    for g in games().into_iter().filter(|g| version_from_path(g) == Some(retoc::version::EngineVersion::UE4_27)) {
+        let copy = copy_game(&g, "ue4bundles");
+        let mut o = options(false);
+        o.legacy_engine_version = Some(retoc::version::EngineVersion::UE4_27);
+        o.pack.validate_on_replace = crate::config::ValidateOnReplace::Error;
+        let src = copy.join("legacy");
+        let mut containers: Vec<(PathBuf, Vec<Vec<String>>)> = Vec::new();
+        for t in targets(&copy) {
+            let shown: Vec<String> = extract_named_list(&t).into_iter().filter(|f| f.ends_with(".uasset") || f.ends_with(".umap")).collect();
+            containers.push((t.clone(), shown.iter().map(|s| extract_legacy(&t, s, &src, &o)).collect()));
+        }
+        let utocs: Vec<PathBuf> = containers.iter().map(|c| c.0.clone()).collect();
+        let original: Vec<(PathBuf, Vec<u8>)> = utocs.iter().flat_map(|t| [t.clone(), t.with_extension("ucas")]).map(|p| (p.clone(), std::fs::read(&p).unwrap())).collect();
+        let game = Ue4View::read(&utocs);
+        assert!(game.loads());
+        let (mut identical, mut same_header, mut arcs) = (0, 0, 0);
+        let mut check = |what: &str, now: Ue4View, packed: usize| {
+            assert!(now.loads(), "{g:?} {what}: packages wait for each other");
+            let (all, early) = game.early(&now);
+            assert_eq!(early, 0, "{g:?} {what}: {early} of {all} waits end too early");
+            for (id, p) in &game.0 {
+                assert_eq!(p.0, now.0[id].0, "{g:?} {what}: bundles of {id:016x}");
+            }
+            arcs += all;
+            if packed == 1 {
+                identical += game.0.iter().all(|(id, p)| p.2 == now.0[id].2) as usize;
+                same_header += game.0.iter().all(|(id, p)| { let s = |v: &Vec<(usize, u64, i32)>| { let mut v = v.clone(); v.sort(); v }; s(&p.1) == s(&now.0[id].1) }) as usize;
+            }
+        };
+        let mut single = 0;
+        for (t, packages) in &containers {
+            let mut groups: Vec<Vec<String>> = packages.clone();
+            single += groups.len();
+            groups.extend(packages.chunks(5).map(|c| c.concat()));
+            groups.push(packages.concat());
+            for items in groups {
+                let count = items.iter().filter(|i| i.ends_with(".uexp")).count();
+                let st = pack::pack_files(&t.with_extension("ucas"), None, &src, &items, pack::PK_PACK_SAVE_PATHS, &o).unwrap_or_else(|e| panic!("{g:?} {items:?}: {e:?}"));
+                assert!(st.replaced >= count);
+                check(&items[0], Ue4View::read(&utocs), count);
+                original.iter().for_each(|(p, d)| std::fs::write(p, d).unwrap());
+            }
+        }
+        // a new container over the game's
+        for (_, packages) in &containers {
+            for items in [packages[0].clone(), packages.concat()] {
+                let new = copy.join("Mod_P.utoc");
+                confirm_answers(&[true, true]);
+                pack::pack_files(&new.with_extension("ucas"), None, &src, &items, pack::PK_PACK_SAVE_PATHS, &o).unwrap_or_else(|e| panic!("{g:?} new container: {e:?}"));
+                check("new container", Ue4View::read(&[utocs.clone(), vec![new.clone()]].concat()), 0);
+                for e in ["utoc", "ucas", "pak"] {
+                    let _ = std::fs::remove_file(new.with_extension(e));
+                }
+            }
+        }
+        eprintln!("{}: {} packages, {arcs} waits checked; packed alone: {identical} of {single} byte-identical, {same_header} same waits", g.display(), game.0.len());
+        tested += 1;
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+    assert!(tested > 0 || games().is_empty());
+}
+
+/// A raw 4.27 package that finishes an export one bundle later than the game's packages wait for.
+#[test]
+fn ue4_raw_file_with_moved_bundles_is_reported() {
+    let _l = lock();
+    for g in games().into_iter().filter(|g| version_from_path(g) == Some(retoc::version::EngineVersion::UE4_27)) {
+        let copy = copy_game(&g, "ue4raw");
+        let view = Ue4View::read(&targets(&copy));
+        let waited = |id: u64| view.0.iter().any(|(_, p)| p.1.iter().any(|a| a.1 == id && a.2 == 0));
+        for t in targets(&copy) {
+            let s = snapshot(&t);
+            let shown = extract_named_list(&t);
+            let Some((key, id)) = s.files.iter().find(|(_, id)| view.0.get(&iostore::ChunkId(**id).id64()).is_some_and(|p| iostore::ChunkId(**id).kind(s.version) == ChunkKind::ExportBundleData && p.0.len() == 2 && p.0[0].len() > 1) && waited(iostore::ChunkId(**id).id64())) else { continue };
+            let item = shown.iter().find(|x| x.to_lowercase().replace('\\', "/") == *key).unwrap().clone();
+            let mut data = s.chunks[id].clone();
+            let at = u32::from_le_bytes(data[48..52].try_into().unwrap()) as usize; // FPackageSummary::ExportBundlesOffset
+            let mut add = |o: usize, n: i32| { let v = i32::from_le_bytes(data[at + o..at + o + 4].try_into().unwrap()) + n; data[at + o..at + o + 4].copy_from_slice(&v.to_le_bytes()) };
+            // bundle headers: first entry, entry count
+            add(4, -1);
+            add(8, -1);
+            add(12, 1);
+            let src = copy.join("raw");
+            let file = src.join(item.replace('\\', "/"));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, &data).unwrap();
+            let mut o = options(false);
+            o.pack.validate_on_replace = crate::config::ValidateOnReplace::Error;
+            let Err(PackError::User(m)) = pack::pack_files(&t.with_extension("ucas"), None, &src, std::slice::from_ref(&item), pack::PK_PACK_SAVE_PATHS, &o) else { panic!("not refused") };
+            assert!(m.contains("loads later than other packages expect") && m.contains("imported by"), "{m}");
+            eprintln!("{m}");
+            // the game's own file passes
+            std::fs::write(&file, &s.chunks[id]).unwrap();
+            pack::pack_files(&t.with_extension("ucas"), None, &src, std::slice::from_ref(&item), pack::PK_PACK_SAVE_PATHS, &o).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&copy);
+    }
+}

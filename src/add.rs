@@ -127,6 +127,8 @@ pub enum AddIssue {
     PathMismatch { name: String, to: Option<String> },
     /// A material: no shader maps can be built for it (its shader library isn't packed).
     Material,
+    /// UE 4.27: packages that would wait for each other forever.
+    LoadCircle(Vec<String>),
 }
 
 impl AddIssue {
@@ -137,6 +139,7 @@ impl AddIssue {
         match self {
             AddIssue::PathMismatch { name, to: Some(to) } => format!("its name is {name}: belongs at {to}"),
             AddIssue::PathMismatch { name, to: None } => format!("its name is {name}, which no folder of the game gives"),
+            AddIssue::LoadCircle(p) => validate::circle_text(p),
             AddIssue::Material => "a material: packed without shader maps (its shader library isn't packed), so it may not render".into(),
         }
     }
@@ -226,6 +229,9 @@ pub fn plan_new(cands: &[Candidate], game: &GameView, mode: ValidateOnAdd) -> Ne
                 if mode == ValidateOnAdd::Fix {
                     to = target;
                 }
+            }
+            if let Some(x) = converted.filter(|x| !x.circle.is_empty()) {
+                plan.findings.push(AddFinding { file: shown.clone(), issue: AddIssue::LoadCircle(x.circle.clone()) });
             }
             if is_material(&h) {
                 plan.findings.push(AddFinding { file: shown.clone(), issue: AddIssue::Material });

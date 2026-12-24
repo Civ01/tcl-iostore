@@ -760,6 +760,9 @@ pub fn validate_steps(steps: &[Step], game: &Game, utoc: &Path, target_header: O
     let mut v = Validation::default();
     let mut cache = HeaderCache::default();
     let mut opened: HashMap<String, Container> = HashMap::new();
+    let mut ue4: Option<crate::ue4_bundles::Ue4Game> = None;
+    // packages whose own waits were worked out anew; raw ones keep the numbers they have
+    let replaced: std::collections::HashSet<retoc::FPackageId> = steps.iter().filter(|s| s.input.converted.is_some()).map(|s| retoc::FPackageId(s.id.id64())).collect();
     for s in steps {
         let (src_utoc, index) = match &s.op {
             Op::Replace { index } => (utoc.to_path_buf(), *index as u32),
@@ -826,7 +829,16 @@ pub fn validate_steps(steps: &[Step], game: &Game, utoc: &Path, target_header: O
                 continue;
             }
         };
-        let check = validate::compare(&old, &new, &entry, hv);
+        let mut check = validate::compare(&old, &new, &entry, hv);
+        if crate::ue4_bundles::numbered(hv) {
+            let ue4 = ue4.get_or_insert_with(|| crate::ue4_bundles::Ue4Game::new(game, gc.version, toc, hv));
+            if let Some((late, fewer)) = crate::ue4_bundles::check(ue4, package, &new, &replaced) {
+                check.issues.push(Issue::BundlesChanged { late, fewer });
+            }
+            if let Some(c) = s.input.converted.as_ref().filter(|c| !c.circle.is_empty()) {
+                check.issues.push(Issue::LoadCircle { packages: c.circle.clone() });
+            }
+        }
         if check.issues.is_empty() {
             continue;
         }
